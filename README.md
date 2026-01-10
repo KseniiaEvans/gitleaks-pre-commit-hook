@@ -39,7 +39,6 @@ curl -sSL https://raw.githubusercontent.com/KseniiaEvans/gitleaks-pre-commit-hoo
 ./install.sh              # Interactive installation
 ./install.sh --enable     # Auto-enable hook
 ./install.sh --disable    # Install but keep disabled
-./install.sh --force      # Skip all prompts
 ./install.sh --help       # Show help
 ```
 
