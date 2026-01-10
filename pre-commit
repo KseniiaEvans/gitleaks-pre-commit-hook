@@ -1,0 +1,228 @@
+#!/usr/bin/env bash
+
+# === Section 1: Constants ===
+
+FALLBACK_URL="https://raw.githubusercontent.com/KseniiaEvans/gitleaks-pre-commit-hook/refs/heads/main/install.sh"
+GITLEAKS_HOOK_CONFIG_KEY="gitleaks.pre-commit.enabled"
+GITLEAKS_HOOK_CONFIG_VALUE="true"
+GITLEAKS_VERSION="8.16.3"
+INSTALL_DIR="${HOME}/.local/bin"
+GITLEAKS_BIN="${INSTALL_DIR}/gitleaks"
+
+# === Section 2: Utility functions ===
+
+log() {
+    echo -e "\033[1;34m[INFO]\033[0m $1"
+}
+
+error() {
+    echo -e "\033[1;31m[ERROR]\033[0m $1" >&2
+}
+
+warn() {
+    echo -e "\033[1;33m[WARNING]\033[0m $1"
+}
+
+# === Section 3: Checks ===
+
+is_enabled() {
+    local enabled=$(git config --bool --get "$GITLEAKS_HOOK_CONFIG_KEY" 2>/dev/null)
+    if [[ "$enabled" == "true" ]]; then
+        return 0
+    else
+        return 1
+    fi
+}
+
+enable_hook() {
+    git config --local "$GITLEAKS_HOOK_CONFIG_KEY" "$GITLEAKS_HOOK_CONFIG_VALUE"
+    log "Gitleaks pre-commit hook enabled via git config."
+}
+
+check_gitleaks_installed() {
+    if command -v gitleaks >/dev/null 2>&1; then
+        return 0
+    else
+        return 1
+    fi
+}
+
+# === Section 4: Check SKIP GITLEAKS===
+
+check_skip() {
+    if [[ "$SKIP_GITLEAKS" == 1 ]]; then
+        log "SKIP_GITLEAKS is set to 1. Skipping gitleaks check."
+        return 0
+    else
+        return 1
+    fi
+}
+
+
+# === Section 5: Fallback Gitleaks Installation ===
+
+detect_os() {
+    local os=$(uname -s | tr '[:upper:]' '[:lower:]')
+    case "$os" in
+        darwin) echo "darwin" ;;
+        linux) echo "linux" ;;
+        mingw*|msys*|cygwin*) echo "windows" ;;
+    esac
+}
+
+detect_arch() {
+    local arch=$(uname -m)
+    case "$arch" in
+        x86_64) echo "x64" ;;
+        aarch64|arm64) echo "arm64" ;;
+        *) echo "$arch" ;;
+    esac
+}
+
+install_gitleaks() {
+    log "Gitleaks not found. Installing version ${GITLEAKS_VERSION}..."
+
+    local os=$(detect_os)
+    local arch=$(detect_arch)
+    
+    # Create installation directory
+    mkdir -p "${INSTALL_DIR}"
+
+    local download_url=""
+    local file_extension=""
+
+    if [ "$os" = "windows" ]; then
+        file_extension="zip"
+    else
+        file_extension="tar.gz"
+    fi
+
+    download_url="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_${os}_${arch}.${file_extension}"
+
+    log "Downloading from: ${download_url}"
+
+    local temp_dir=$(mktemp -d)
+    local download_file="${temp_dir}/gitleaks.${file_extension}"
+
+    # Download gitleaks
+    if command -v curl &> /dev/null; then
+        curl -sSL -o "${download_file}" "${download_url}"
+    elif command -v wget &> /dev/null; then
+        wget -q -O "${download_file}" "${download_url}"
+    else
+        error "Neither curl nor wget found. Please install one of them."
+        exit 1
+    fi
+
+    # Extract based on file type
+    if [ "$file_extension" = "tar.gz" ]; then
+        tar -xzf "${download_file}" -C "${temp_dir}"
+    else
+        unzip -q "${download_file}" -d "${temp_dir}"
+    fi
+
+    # Move binary to installation directory
+    if [ -f "${temp_dir}/gitleaks" ]; then
+        mv "${temp_dir}/gitleaks" "${GITLEAKS_BIN}"
+        chmod +x "${GITLEAKS_BIN}"
+    elif [ -f "${temp_dir}/gitleaks.exe" ]; then
+        mv "${temp_dir}/gitleaks.exe" "${GITLEAKS_BIN}.exe"
+        chmod +x "${GITLEAKS_BIN}.exe"
+        GITLEAKS_BIN="${GITLEAKS_BIN}.exe"
+    else
+        error "Failed to find gitleaks binary in downloaded archive"
+        rm -rf "${temp_dir}"
+        exit 1
+    fi
+
+    # Cleanup
+    rm -rf "${temp_dir}"
+
+    log "Gitleaks ${GITLEAKS_VERSION} installed successfully to ${GITLEAKS_BIN}"
+
+    # Add to PATH suggestion
+    if [[ ":$PATH:" != *":${INSTALL_DIR}:"* ]]; then
+        warn "Note: ${INSTALL_DIR} is not in your PATH"
+        log "Add this to your ~/.bashrc or ~/.zshrc:"
+        echo -e "${YELLOW}export PATH=\"\${PATH}:${INSTALL_DIR}\"${NC}"
+    fi
+}
+
+# === Section 7: Run scanning for leaks  ===
+
+get_gitleaks_cmd() {
+    if command -v gitleaks &> /dev/null; then
+        echo "gitleaks"
+    elif [ -f "${GITLEAKS_BIN}" ] && [ -x "${GITLEAKS_BIN}" ]; then
+        echo "${GITLEAKS_BIN}"
+    else
+        error "Gitleaks not found after installation"
+        exit 1
+    fi
+}
+
+run_gitleaks() {
+    local gitleaks_cmd=$(get_gitleaks_cmd)
+
+    if $gitleaks_cmd protect --staged --redact --verbose 2>&1; then
+        log "No secrets detected! ✓"
+        return 0
+    else
+        local exit_code=$?
+
+        if [[ $exit_code == 1 ]]; then
+            echo ""
+            error "╔═══════════════════════════════════════════════════════╗"
+            error "║  SECRETS DETECTED - COMMIT BLOCKED                    ║"
+            error "╚═══════════════════════════════════════════════════════╝"
+            echo ""
+            error "Gitleaks has detected potential secrets in your staged files."
+            echo ""
+            log "What to do next:"
+            echo "  1. Review the findings above"
+            echo "  2. Remove the secrets from your code"
+            echo "  3. Use environment variables or secret management tools"
+            echo "  4. Stage your changes again and retry the commit"
+            echo ""
+            log "To bypass this check (NOT RECOMMENDED):"
+            echo "  git commit --no-verify"
+            echo ""
+            log "To disable this hook permanently (NOT RECOMMENDED):"
+            echo "  git config hooks.gitleaks.enabled false"
+            echo ""
+            return 1
+        else
+            error "Gitleaks scan failed with exit code: $exit_code"
+            return 1
+        fi
+    fi
+}
+
+# === Section 8: Main functions ===
+main() {
+    if check_skip; then
+        exit 0
+    fi
+
+    log "Starting Gitleaks pre-commit hook..."
+    if ! check_gitleaks_installed; then
+        error "Gitleaks is not installed. Installing..."
+        install_gitleaks
+    fi
+
+    if ! is_enabled; then
+        log "Gitleaks pre-commit hook is disabled via git config."
+        log "To enable it, run:"
+        log "  git config hooks.gitleaks.enabled true"
+
+    
+    fi
+
+    if run_gitleaks; then
+        exit 0
+    else
+        exit 1
+    fi
+}
+
+main
